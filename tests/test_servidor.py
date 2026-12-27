@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -33,27 +34,40 @@ import json, os, sys, time
 a = sys.argv[1:]
 modo = os.environ.get("CARAMUJO_FAKE", "ok")
 url = a[-1]
+with open(os.environ["CARAMUJO_HOME"] + "/chamadas", "a") as f:
+    f.write(json.dumps(a) + "\n")
+if "-J" in a:
+    time.sleep(0.5)
+    print(json.dumps({"id": "x", "title": "Titulo Lido", "channel": "Canal", "duration": 100, "formats": [
+        {"vcodec": "none", "acodec": "opus", "abr": 130, "asr": 48000, "filesize": 1000}]})); sys.exit(0)
+if modo == "leitura_vencida" and "--load-info-json" in a:
+    print("ERROR: unable to download video data: HTTP Error 403: Forbidden"); sys.exit(1)
 if modo == "403_sem_cache" and "--no-cache-dir" not in a:
     print("ERROR: unable to download video data: HTTP Error 403: Forbidden"); sys.exit(1)
 if modo == "privado":
     print("ERROR: [youtube] abc: Private video. Sign in if you've been granted access"); sys.exit(1)
 if modo == "mudo":
     print("[youtube] abc: Downloading webpage", flush=True); time.sleep(60); sys.exit(0)
-saida = a[a.index("-o") + 1]
-pasta = os.path.dirname(saida)
+caminhos = dict(x.split(":", 1) for i, x in enumerate(a) if a[i - 1] == "-P")
+pasta, temp = caminhos["home"], caminhos["temp"]
 info = None
 for i, x in enumerate(a):
     if x == "--print-to-file":
         info = a[i + 2]
 ext = "wav" if "wav" in a else ("mp3" if "mp3" in a else "mp4")
 lento = modo == "lento"
+if lento:
+    open(os.path.join(temp, "Titulo Fake.webm.part"), "w").write("x")
 for n in range(1, 6):
     print("CRMJ|downloading|%d|1000|NA|2000.0|1|251|SINGLE|Titulo Fake" % (n * 200), flush=True)
     time.sleep(2 if lento else 0)
 print("CRMJ|finished|1000|1000|NA|2000.0|NA|251|SINGLE|Titulo Fake", flush=True)
-open(os.path.join(pasta, "Titulo Fake.f251.webm.part"), "w").write("x")
+open(os.path.join(temp, "Titulo Fake.f251.webm.part"), "w").write("x")
 print("CRMJPP|started|ExtractAudio", flush=True)
-alvo = os.path.join(pasta, "Titulo Fake." + ext)
+vid = url.split("v=")[-1]
+alvo = os.path.join(pasta, "Titulo Fake" + (" [%s]" % vid if "[%(id)s]" in a[a.index("-o") + 1] else "") + "." + ext)
+if os.path.exists(alvo) and "--exec" in a:
+    print("CARAMUJO_NOME_OCUPADO"); print("ERROR: Postprocessing: Command returned error code 1"); sys.exit(1)
 open(alvo, "wb").write(b"dados")
 print("CRMJPP|started|MoveFiles", flush=True)
 vid = url.split("v=")[-1]
@@ -204,6 +218,21 @@ class TestComando(Base):
         self.assertEqual(v0[v0.index("-S") + 1], "vcodec:h264,acodec:m4a")
         self.assertIn("bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b", self.cmd("video_max"))
 
+    def test_checagem_de_nome_antes_de_baixar(self):
+        c = self.cmd("video")
+        modelo = c[c.index("--exec") + 1]
+        self.assertIn("--abort-on-error", c)
+        self.assertTrue(modelo.startswith("before_dl:"))
+        # imita o yt-dlp: troca o campo e desfaz o %% ; depois roda no shell de verdade
+        d = os.path.join(TMP, "nome")
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, "Feat. A's 100%.mp4"), "w").close()
+        for nome, codigo in (("Feat. A's 100%.webm", 1), ("Feat. Outro.webm", 0)):
+            q = "'" + os.path.join(d, nome).replace("'", "'\"'\"'") + "'"
+            sh = modelo[len("before_dl:"):].replace("%%", "\0").replace("%(filename)q", q).replace("\0", "%")
+            r = subprocess.run(sh, shell=True, capture_output=True, text=True)
+            self.assertEqual((r.returncode, srv.NOME_OCUPADO in r.stdout), (codigo, bool(codigo)), nome)
+
     def test_passo_vai_antes_da_url(self):
         c = self.cmd("sample", ["--no-cache-dir", "--force-ipv4"])
         self.assertEqual(c[-3:-1], ["--no-cache-dir", "--force-ipv4"])
@@ -342,19 +371,119 @@ class TestArquivos(Base):
         self.assertEqual([x["titulo"] for x in h], ["B", "A"])
         self.assertEqual([x["existe"] for x in h], [False, True])
 
-    def test_limpar_parciais(self):
-        d = os.path.join(TMP, "parciais")
-        os.makedirs(d, exist_ok=True)
-        for nome in ("a.f251.webm", "a.f137.mp4.part", "b.part", "c.ytdl", "d.temp.wav", "fim.wav",
-                     "Song.fantastic.mp3", "Outra Musica.mp3"):
-            open(os.path.join(d, nome), "w").write("x")
-        velho = os.path.join(d, "velho.part")
-        open(velho, "w").write("x")
-        os.utime(velho, (time.time() - 3600, time.time() - 3600))
-        n = srv.limpar_parciais(d, time.time() - 60)
-        restam = sorted(os.listdir(d))
-        self.assertEqual(n, 5)
-        self.assertEqual(restam, ["Outra Musica.mp3", "Song.fantastic.mp3", "fim.wav", "velho.part"])
+    def test_soma_oficial(self):
+        arq = os.path.join(TMP, "z.zip")
+        with open(arq, "wb") as f:
+            f.write(b"abc")
+        h = hashlib.sha256(b"abc").hexdigest()
+        self.assertTrue(srv.soma_confere(arq, "00  outro\n%s  z.zip\n" % h, "z.zip"))
+        self.assertFalse(srv.soma_confere(arq, "%s  outro.zip\n" % h, "z.zip"))
+        self.assertFalse(srv.soma_confere(arq, "%s  z.zip\n" % ("0" * 64), "z.zip"))
+
+    def test_troca_de_versao_guarda_a_anterior(self):
+        os.makedirs(srv.PASTA_BIN, exist_ok=True)
+        for i, v in enumerate(("1", "2", "3")):
+            p = os.path.join(srv.PASTA_BIN, "ytdlp-" + v)
+            os.makedirs(p)
+            exe = os.path.join(p, srv.NOME_NA_PASTA)
+            open(exe, "w").close()
+            os.chmod(exe, 0o755)
+            os.utime(p, (1000 + i, 1000 + i))
+            srv.apontar_atual(p)
+        srv.podar_versoes()
+        self.assertEqual(sorted(n for n in os.listdir(srv.PASTA_BIN) if n.startswith("ytdlp-")), ["ytdlp-2", "ytdlp-3"])
+        self.assertIn("ytdlp-3", srv.achar_exe("yt-dlp"))
+        shutil.rmtree(srv.PASTA_BIN)
+
+
+LINKS = [   # (link, id esperado, url limpa esperada)
+    ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1", "dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+    ("https://www.instagram.com/reel/Cabc_12-x/?igsh=rastreio", "instagram:Cabc_12-x", "https://www.instagram.com/reel/Cabc_12-x"),
+    ("https://www.instagram.com/fulano.beats/p/Cabc/", "instagram:Cabc", "https://www.instagram.com/fulano.beats/p/Cabc"),
+    ("https://www.instagram.com/reels/audio/123/", None, None),
+    ("https://www.instagram.com/fulano/", None, None),
+    ("https://www.tiktok.com/@a.b/video/123?lang=pt", "tiktok:123", "https://www.tiktok.com/@a.b/video/123"),
+    ("https://vm.tiktok.com/ZSe4/", "tiktok:ZSe4", "https://vm.tiktok.com/ZSe4"),
+    ("https://twitter.com/a/status/99/video/1", "x:99", "https://x.com/a/status/99"),
+    ("https://x.com/home", None, None),
+    ("https://m.soundcloud.com/art/faixa-1?in=x", "soundcloud:art/faixa-1", "https://soundcloud.com/art/faixa-1"),
+    ("https://soundcloud.com/art/sets/disco", None, None),
+    ("https://soundcloud.com/art/tracks", None, None),
+    ("https://soundcloud.com/discover/algo", None, None),
+    ("https://vimeo.com/123456?share=copy", "vimeo:123456", "https://vimeo.com/123456"),
+    ("https://vimeo.com/123abc", None, None),
+    ("https://www.facebook.com/watch/?v=55&ref=x", "facebook:55", "https://www.facebook.com/watch/?v=55"),
+    ("https://www.facebook.com/pag/videos/titulo/77/", "facebook:77", "https://www.facebook.com/pag/videos/titulo/77"),
+    ("https://clips.twitch.tv/Nome-abc", "twitch:Nome-abc", "https://clips.twitch.tv/Nome-abc"),
+    ("https://www.twitch.tv/canal/clip/Nome", "twitch:Nome", "https://www.twitch.tv/canal/clip/Nome"),
+    ("https://old.reddit.com/r/beats/comments/abc1/titulo/", "reddit:abc1", "https://www.reddit.com/r/beats/comments/abc1"),
+    ("https://user:senha@x.com:8080/a/status/9", "x:9", "https://x.com/a/status/9"),
+    ("https://instagram.com.evil.com/p/abc", None, None),
+    ("https://evil.com/?u=https://x.com/a/status/9", None, None),
+    ("http://127.0.0.1:8765/p/abc", None, None),
+    ("file:///etc/passwd", None, None),
+    ("--exec=rm", None, None),
+    ("", None, None),
+]
+
+
+class TestSites(Base):
+    def test_servidor_reconhece(self):
+        for url, ident, limpa in LINKS:
+            m = srv.ler_link(url)
+            self.assertEqual((m and m["id"], m and m["url"]), (ident, limpa), url)
+
+    def test_extensao_concorda_com_o_servidor(self):
+        node = shutil.which("node") or shutil.which("deno")
+        if not node:
+            self.skipTest("sem node nem deno")
+        arq = os.path.join(TMP, "links.mjs")
+        with open(arq, "w", encoding="utf-8") as f:
+            f.write("const { lerLink } = await import(%s);\nconsole.log(JSON.stringify(%s.map(lerLink)));" % (
+                json.dumps("data:text/javascript;base64," + base64.b64encode(
+                    open(os.path.join(RAIZ, "extensao", "comum.js"), "rb").read()).decode()),
+                json.dumps([l[0] for l in LINKS])))
+        r = subprocess.run([node, arq] if "node" in os.path.basename(node) else [node, "run", arq],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [srv.ler_link(l[0]) for l in LINKS])
+
+    def test_comando_fora_do_youtube(self):
+        cfg = srv.carregar_config()
+        c = srv.montar_comando("https://www.instagram.com/p/abc", "video", "/d", [], "/tmp/i", cfg)
+        self.assertEqual(c[c.index("--use-extractors") + 1], "default,-generic")
+        self.assertIn("[%(id)s]", c[c.index("-o") + 1])
+        y = srv.montar_comando("https://www.youtube.com/watch?v=aaaaaaaaaaa", "video", "/d", [], "/tmp/i", cfg)
+        self.assertNotIn("--use-extractors", y)
+
+    def test_escada_sem_clientes_do_youtube(self):
+        est = {"vencedora": {"nome": "IPv4", "quando": time.time()}}
+        n = [p["nome"] for p in srv.montar_escada(srv.carregar_config(), est, "tiktok")]
+        self.assertEqual(n, ["padrão", "sem cache", "yt-dlp novo", "IPv4"])
+
+    def test_erros_citam_o_site_certo(self):
+        c = srv.classificar_erro(["ERROR: [vimeo] 1: The web client only works when logged-in. Use --cookies"], {}, "Vimeo")
+        self.assertEqual((c["nome"], c["acao"], c["final"]), ("login", "cookies", True))
+        self.assertIn("Vimeo", c["texto"])
+        self.assertNotIn("YouTube", c["texto"])
+        self.assertEqual(srv.classificar_erro(["ERROR: [twitter] 1: No video could be found in this tweet"])["nome"], "sem_video")
+
+
+class TestTamanhos(Base):
+    INFO = {"duration": 100, "formats": [
+        {"vcodec": "none", "acodec": "mp4a", "abr": 128, "asr": 44100, "filesize": 1600000},
+        {"vcodec": "avc1.64", "acodec": "none", "height": 1920, "width": 1080, "ext": "mp4", "filesize": 20000000},
+        {"vcodec": "avc1.64", "acodec": "none", "height": 1920, "width": 1080, "protocol": "m3u8_native", "tbr": 9000},
+        {"vcodec": "av01", "acodec": "none", "height": 1920, "width": 1080, "ext": "mp4", "filesize": 9000000, "tbr": 1},
+        {"vcodec": "av01", "acodec": "none", "height": 3840, "width": 2160, "ext": "mp4", "filesize": 90000000}]}
+
+    def test_por_perfil(self):
+        t = srv.estimar_tamanhos(self.INFO, srv.carregar_config())
+        self.assertEqual(t, {"sample": 17640000, "referencia": 2375000, "video": 21600000, "video_max": 91600000})
+
+    def test_sem_dados(self):
+        self.assertEqual(srv.estimar_tamanhos({}, {}), {})
+        self.assertEqual(srv.estimar_tamanhos({"formats": [{"vcodec": "h264", "height": 720}]}, {}), {})
 
 
 class TestFila(Base):
@@ -384,6 +513,7 @@ class TestFila(Base):
         srv.FILA.proximo()           # a vira ativo
         b = self.job("bbbbbbbbbbb")
         srv.FILA.adicionar(b)
+        os.makedirs(srv.pasta_parciais(a.id, TMP))
         # "reinicia" o servidor
         srv.FILA = srv.Fila()
         srv.retomar()
@@ -391,6 +521,7 @@ class TestFila(Base):
         self.assertEqual([j["id"] for j in s["fila"]], [b.id])
         self.assertEqual(s["recentes"][0]["estado"], "erro")
         self.assertIn("reiniciou", s["recentes"][0]["texto"])
+        self.assertFalse(os.path.exists(srv.PASTA_PARCIAIS))
         self.assertEqual(s["recentes"][0]["acao"], "tentar")
 
 
@@ -437,6 +568,69 @@ class TestExecucao(Base):
         # segundo clique no mesmo vídeo é duplicado
         self.assertIsNotNone(srv.ja_baixado(srv.carregar_config(), "aaaaaaaaaaa", "sample", "samples"))
 
+    def chamadas(self):
+        with open(os.path.join(srv.PASTA_APP, "chamadas")) as f:
+            return [json.loads(l) for l in f]
+
+    def ler_antes(self, vid):
+        srv.LEITURAS = srv.Leituras()
+        srv.LEITURAS.limpar_disco()
+        if os.path.exists(os.path.join(srv.PASTA_APP, "chamadas")):
+            os.remove(os.path.join(srv.PASTA_APP, "chamadas"))
+        m = srv.ler_link("https://www.youtube.com/watch?v=" + vid)
+        return srv.LEITURAS.pedir(m, srv.carregar_config()), m
+
+    def test_download_espera_e_usa_a_leitura(self):
+        it, m = self.ler_antes("ggggggggggg")
+        self.assertIs(srv.LEITURAS.pedir(m, srv.carregar_config()), it)     # 2 popups, 1 leitura só
+        j = self.rodar("ok", vid="ggggggggggg")                             # clicou antes de terminar
+        self.assertEqual((j.estado, j.estrategia, j.tentativa), ("ok", "leitura pronta", 1), j.texto)
+        c = self.chamadas()
+        self.assertEqual(len(c), 2)
+        self.assertEqual(c[1][-2:], ["--load-info-json", it["arquivo"]])
+        self.assertIsNone(srv.carregar_estado().get("vencedora"))
+
+    def test_leitura_vencida_cai_no_caminho_normal(self):
+        self.ler_antes("hhhhhhhhhhh")
+        j = self.rodar("leitura_vencida", vid="hhhhhhhhhhh")
+        self.assertEqual((j.estado, j.estrategia, j.tentativa), ("ok", "padrão", 2), j.texto)
+
+    def test_leitura_velha_nao_e_usada(self):
+        it, _ = self.ler_antes("iiiiiiiiiii")
+        it["pronto"].wait(20)
+        it["quando"] -= srv.VALIDADE_LEITURA + 1
+        self.assertEqual(self.rodar("ok", vid="iiiiiiiiiii").estrategia, "padrão")
+
+    def test_baixa_sem_poder_listar_a_pasta(self):
+        lista = srv.os.listdir
+        def negado(p="."):
+            if "Samples" in str(p):
+                raise PermissionError(1, "Operation not permitted")
+            return lista(p)
+        srv.os.listdir = negado
+        try:
+            self.assertEqual(self.rodar("ok", vid="jjjjjjjjjjj").estado, "ok")
+        finally:
+            srv.os.listdir = lista
+
+    def test_outro_disco_guarda_os_pedacos_nele(self):
+        original = srv.outro_disco
+        srv.outro_disco = lambda d: True
+        try:
+            pasta = srv.carregar_config()["destinos"][1]["caminho"]
+            self.assertTrue(srv.pasta_parciais(1, pasta).startswith(os.path.join(pasta, ".caramujo-parciais")))
+            self.assertEqual(self.rodar("ok", vid="ooooooooooo").estado, "ok")
+            self.assertNotIn(".caramujo-parciais", os.listdir(pasta))
+        finally:
+            srv.outro_disco = original
+
+    def test_mesmo_titulo_nao_toma_o_lugar_do_outro(self):
+        a = self.rodar("ok", vid="kkkkkkkkkkk")
+        b = self.rodar("ok", vid="lllllllllll")
+        self.assertEqual((a.estado, b.estado), ("ok", "ok"))
+        self.assertTrue(b.arquivo.endswith("Titulo Fake [lllllllllll].wav"), b.arquivo)
+        self.assertTrue(os.path.isfile(a.arquivo))
+
     def test_perfil_define_extensao(self):
         self.assertTrue(self.rodar("ok", "referencia", "bbbbbbbbbbb").arquivo.endswith(".mp3"))
         self.assertTrue(self.rodar("ok", "video", "ccccccccccc").arquivo.endswith(".mp4"))
@@ -459,6 +653,9 @@ class TestExecucao(Base):
 
     def test_cancelar_no_meio(self):
         os.environ["CARAMUJO_FAKE"] = "lento"
+        pasta = srv.carregar_config()["destinos"][1]["caminho"]
+        os.makedirs(pasta, exist_ok=True)
+        open(os.path.join(pasta, "alheio.part"), "w").close()
         job = srv.Job("https://www.youtube.com/watch?v=ddddddddddd", "sample", "samples", "x")
         srv.FILA.adicionar(job)
         j = srv.FILA.proximo()
@@ -474,7 +671,9 @@ class TestExecucao(Base):
         srv.FILA.concluir(j)
         self.assertEqual(j.estado, "cancelado")
         pasta = srv.carregar_config()["destinos"][1]["caminho"]
-        self.assertFalse([n for n in os.listdir(pasta) if n.endswith(".part")])
+        self.assertFalse([n for n in os.listdir(pasta) if n.endswith(".part") and n != "alheio.part"])
+        self.assertFalse(os.path.exists(srv.PASTA_PARCIAIS))
+        self.assertTrue(os.path.exists(os.path.join(pasta, "alheio.part")))     # de outro programa
 
     def test_vigia_mata_processo_mudo(self):
         srv.LIMITE_SILENCIO = 1
@@ -539,6 +738,11 @@ class TestHttp(Base):
         self.assertEqual(s, 400)
         s, d, _ = self.req("POST", "/baixar", {"url": "https://www.youtube.com/watch?v=aaaaaaaaaaa", "perfil": "nada"}, self.EXT)
         self.assertEqual(s, 400)
+        s, d, _ = self.req("POST", "/baixar", {"url": "https://soundcloud.com/a/b", "perfil": "video"}, self.EXT)
+        self.assertEqual(s, 400)
+        self.assertIn("só tem áudio", d["erro"])
+        s, d, _ = self.req("GET", "/info?url=https://evil.com/p/a", origem=self.EXT)
+        self.assertEqual(s, 400)
         u = {"url": "https://www.youtube.com/watch?v=eeeeeeeeeee&list=PL", "perfil": "sample", "titulo": "T"}
         s, d, _ = self.req("POST", "/baixar", u, self.EXT)
         self.assertEqual((s, d["posicao"]), (202, 0))
@@ -551,6 +755,15 @@ class TestHttp(Base):
         self.assertEqual(s, 200)
         s, _, _ = self.req("POST", "/cancelar", {"id": d["id"]}, self.EXT)
         self.assertEqual(s, 404)
+
+    def test_forcar_so_troca_arquivo_do_proprio_video(self):
+        cfg = srv.carregar_config()
+        arq = os.path.join(TMP, "Som [mmmmmmmmmmm].wav")
+        open(arq, "w").close()
+        srv.registrar_origem(cfg, {"id_video": "mmmmmmmmmmm", "perfil": "sample", "destino": "samples", "arquivo": arq})
+        for vid in ("mmmmmmmmmmm", "nnnnnnnnnnn"):
+            self.req("POST", "/baixar", {"url": "https://youtu.be/" + vid, "perfil": "sample", "forcar": True}, self.EXT)
+        self.assertEqual([(j.forcar, j.com_id) for j in srv.FILA.pendentes], [(True, True), (False, False)])
 
     def test_compat_formato_antigo(self):
         s, d, _ = self.req("POST", "/baixar", {"url": "https://youtu.be/fffffffffff", "formato": "mp3"}, self.EXT)

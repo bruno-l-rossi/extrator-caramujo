@@ -4,7 +4,6 @@
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 APP="$HOME/.caramujo"
-URL_YTDLP="https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp_macos"
 
 echo "== Extrator Caramujo: instalando o servidor local =="
 
@@ -22,14 +21,18 @@ done
 
 # 2) yt-dlp nightly (binário oficial). O servidor se atualiza sozinho a partir daqui.
 mkdir -p "$APP/bin"
-echo "-> baixando o yt-dlp nightly…"
-curl -fL --retry 3 -o "$APP/bin/yt-dlp.novo" "$URL_YTDLP"
-chmod +x "$APP/bin/yt-dlp.novo"
-xattr -d com.apple.quarantine "$APP/bin/yt-dlp.novo" 2>/dev/null || true
-mv -f "$APP/bin/yt-dlp.novo" "$APP/bin/yt-dlp"
-"$APP/bin/yt-dlp" --version
+echo "-> instalando o yt-dlp nightly (uns 55 MB)…"
+if ! /usr/bin/python3 "$DIR/servidor_caramujo.py" --instalar-ytdlp; then
+  echo "!! Não consegui baixar o yt-dlp. Motivo:"
+  tail -1 "$APP/servidor.log"
+  if [ ! -x "$APP/bin/yt-dlp" ] && [ ! -e "$APP/bin/atual" ]; then exit 1; fi
+  echo "   Sigo com o que já está instalado. O servidor tenta de novo sozinho."
+fi
 
 # 3) servidor + agente que sobe no login
+if [ -f "$APP/servidor_caramujo.py" ] && ! cmp -s "$DIR/servidor_caramujo.py" "$APP/servidor_caramujo.py"; then
+  cp "$APP/servidor_caramujo.py" "$APP/servidor_anterior.py"
+fi
 cp "$DIR/servidor_caramujo.py" "$APP/servidor_caramujo.py"
 PLIST="$HOME/Library/LaunchAgents/com.caramujo.servidor.plist"
 mkdir -p "$HOME/Library/LaunchAgents"

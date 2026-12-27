@@ -2,6 +2,18 @@
 
 Cada versão nasceu de uma dor. O que quebrou, o que a gente fez.
 
+## 4.1.0 (2026-12-27)
+
+**Dor:** cada download esperava uns 14 s, mesmo pra um arquivo de 3 MB. E só dava pra puxar do YouTube.
+
+- **yt-dlp em pasta.** O arquivo único se descompactava a cada chamada e perdia 5 s. Em pasta ele abre em 0,2 s. O servidor baixa, confere a soma oficial (SHA-256) e troca de versão sozinho. Guarda a anterior.
+- **Leitura antecipada** (ideia do [yoinks](https://github.com/pablostanley/yoinks), do Pablo Stanley, licença MIT). O popup lê o vídeo ao abrir e o download reaproveita. Num WAV de 3:33: de 14,4 s pra 0,9 s, se o clique vier uns 5 s depois de abrir o popup. Clique imediato leva uns 7 s, porque o YouTube exige essa espera.
+- **Tamanho estimado** em cada botão (também do yoinks).
+- **Outros sites**, em lista fechada: Instagram, TikTok, X, SoundCloud, Vimeo, Facebook, Twitch e Reddit.
+- **Link copiado.** Fora de um vídeo, o popup oferece o link que você copiou.
+- **Título repetido.** 2 vídeos com o mesmo nome na mesma pasta: o segundo ganha o ID no nome. Antes o popup dizia "pronto" e mostrava o arquivo do primeiro.
+- **Limpeza que funciona.** O macOS não deixa o servidor apagar nada em Downloads, então cancelar deixava `.part` por lá. Nas outras pastas, podia apagar o `.part` de outro programa. Agora os pedaços ficam em `~/.caramujo/parciais` e só o arquivo pronto vai pra tua pasta.
+
 ## 4.0.0 (2026-11-16)
 
 **Dor:** baixar em lote era lento e cheio de passo manual. O arquivo nem sempre chegava no formato certo pro FL Studio e pro Final Cut. Erro mandava abrir o Terminal. Ninguém guardava de onde o sample veio.

@@ -3,12 +3,12 @@
 // fechou e reabriu, continua igual.
 
 import {
-  BUILD_ESPERADO, CMD_INSTALAR, idDoVideo, urlLimpa, limparTitulo,
-  pegar, enviar, fmtVelocidade, fmtTempo
+  BUILD_ESPERADO, CMD_INSTALAR, SO_AUDIO, lerLink, limparTitulo,
+  pegar, enviar, fmtVelocidade, fmtTempo, fmtTamanho
 } from './comum.js';
 
 const $ = (id) => document.getElementById(id);
-const S = { status: null, videoUrl: null, videoTitulo: '', timer: null, servidorOk: false };
+const S = { status: null, link: null, leitura: 0, espera: null, videoUrl: null, videoTitulo: '', timer: null, servidorOk: false };
 
 // ---------------------------------------------------------------- helpers de tela --
 
@@ -56,7 +56,10 @@ function esconderBarra() {
 
 function travarBotoes() {
   const livre = !!(S.videoUrl && S.servidorOk);
-  document.querySelectorAll('[data-perfil]').forEach((b) => { b.disabled = !livre; });
+  const soAudio = !!S.link && SO_AUDIO.includes(S.link.site);
+  document.querySelectorAll('[data-perfil]').forEach((b) => {
+    b.disabled = !livre || (soAudio && b.dataset.perfil.startsWith('video'));
+  });
 }
 
 async function copiar(texto, aviso) {
@@ -93,7 +96,7 @@ function textoAtivo(j) {
     if (j.eta) t += ' · falta ' + fmtTempo(j.eta);
     return t;
   }
-  return j.tentativa > 1 ? `Tentando de novo (${j.estrategia})…` : 'Conectando no YouTube…';
+  return j.tentativa > 1 ? `Tentando de novo (${j.estrategia})…` : 'Conectando…';
 }
 
 function acoesDoErro(j) {
@@ -217,7 +220,7 @@ async function carregarHistorico() {
     t.append(sub);
     li.append(t);
     if (e.existe) li.append(botao('Finder', () => enviar('/mostrar', { arquivo: e.arquivo })));
-    if (e.url) li.append(botao('YouTube', () => chrome.tabs.create({ url: e.url })));
+    if (e.url) li.append(botao('Abrir', () => chrome.tabs.create({ url: e.url })));
     ul.append(li);
   }
 }
@@ -269,14 +272,63 @@ async function lerDuracao(tabId) {
   }
 }
 
-function aplicarVideo(url, titulo, duracao) {
+// O servidor lê o vídeo assim que o popup abre. Isso mostra o tamanho de cada formato
+// e deixa a leitura pronta: o download começa quase na hora do clique.
+function mostrarTamanhos(tamanhos) {
+  document.querySelectorAll('[data-perfil]').forEach((b) => {
+    const t = fmtTamanho((tamanhos || {})[b.dataset.perfil]);
+    const el = b.querySelector('.tam');
+    if (el) el.textContent = t ? (b.classList.contains('dl') ? '~' + t : ' · ~' + t) : '';
+  });
+}
+
+async function anteciparLeitura(link) {
+  const vez = ++S.leitura;
+  mostrarTamanhos(null);
+  if (!link || !S.servidorOk) return;
+  const r = await pegar('/info?url=' + encodeURIComponent(link.url), 70000);
+  if (vez !== S.leitura || !r) return;   // já trocou de link
+  if (!r.ok) {
+    if (r.http !== 503) $('meta').textContent = r.erro || '';
+    return;
+  }
+  aplicarVideo(link, r.titulo || S.videoTitulo, r.duracao);
+  if (r.ao_vivo) $('meta').textContent = 'Ao vivo agora. Espera acabar pra baixar.';
+  mostrarTamanhos(r.tamanhos);
+}
+
+// Fora de um vídeo: se o que está copiado é um link que a gente baixa, oferece num botão.
+// O texto copiado só é lido aqui e não sai do popup sem o clique.
+async function oferecerCopiado() {
+  let link = null;
+  try { link = lerLink((await navigator.clipboard.readText()).trim()); } catch { return; }
+  if (!link || $('inpUrl').value) return;
+  $('copiado').replaceChildren(botao(`Usar o link copiado (${link.rotulo})`, () => {
+    $('inpUrl').value = link.url;
+    $('copiado').replaceChildren();
+    usarColado();
+  }));
+}
+
+function usarColado() {
+  clearTimeout(S.espera);
+  const link = lerLink($('inpUrl').value.trim());
+  S.leitura++;
+  mostrarTamanhos(null);
+  aplicarVideo(link, '', null);
+  if (link) S.espera = setTimeout(() => anteciparLeitura(link), 400);
+}
+
+function aplicarVideo(link, titulo, duracao) {
+  const url = link ? link.url : null;
+  S.link = link;
   S.videoUrl = url;
   S.videoTitulo = titulo || '';
-  const id = idDoVideo(url || '');
+  const id = link && link.site === 'youtube' ? link.id : null;
   const thumb = $('thumb');
   if (id) { thumb.src = `https://i.ytimg.com/vi/${id}/mqdefault.jpg`; thumb.style.display = ''; }
   else thumb.style.display = 'none';
-  $('titulo').textContent = url ? (titulo || 'Vídeo do link colado') : 'Nenhum vídeo do YouTube nesta aba.';
+  $('titulo').textContent = url ? (titulo || 'Link do ' + link.rotulo) : 'Nenhum vídeo nesta aba.';
   let meta = '';
   if (duracao) {
     meta = fmtTempo(duracao);
@@ -292,12 +344,15 @@ async function init() {
   $('lnkOpcoes').addEventListener('click', () => chrome.runtime.openOptionsPage());
   $('lnkTestar').addEventListener('click', diagnosticar);
   document.querySelectorAll('[data-perfil]').forEach((b) => b.addEventListener('click', () => baixar(b.dataset.perfil)));
-  $('inpUrl').addEventListener('input', () => aplicarVideo(urlLimpa($('inpUrl').value.trim()), '', null));
+  $('inpUrl').addEventListener('input', usarColado);
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const url = urlLimpa(tab && tab.url ? tab.url : '');
-  aplicarVideo(url, url ? limparTitulo(tab.title) : '', null);
-  if (!url) $('colar').style.display = 'block';
+  const link = lerLink(tab && tab.url ? tab.url : '');
+  aplicarVideo(link, link ? limparTitulo(tab.title) : '', null);
+  if (!link) {
+    $('colar').style.display = 'block';
+    oferecerCopiado();
+  }
 
   const st = await pegar('/status');
   if (!st) { offline(); return; }
@@ -308,7 +363,7 @@ async function init() {
   $('versao').textContent = 'yt-dlp ' + (st.ytdlp_versao || '?') + (st.ytdlp_canal ? ' · ' + st.ytdlp_canal : '');
   for (const p of st.perfis) {
     const btn = document.querySelector(`.dl[data-perfil="${p.id}"]`);
-    if (btn) btn.querySelector('small').textContent = `${p.sub.split(' ')[0]} · ${rotuloDestino(p.destino)}`;
+    if (btn) btn.querySelector('.sub').textContent = `${p.sub.split(' ')[0]} · ${rotuloDestino(p.destino)}`;
   }
   const sel = $('selDestino');
   sel.replaceChildren(new Option('Padrão de cada botão', ''));
@@ -330,11 +385,16 @@ async function init() {
   }
   travarBotoes();
 
-  if (url && tab.id != null) {
-    const dur = await lerDuracao(tab.id);
-    if (dur) aplicarVideo(url, S.videoTitulo, dur);
-  }
   acompanhar();
+  if (!link) {
+    if ($('inpUrl').value) usarColado();   // colou antes de o servidor responder
+    return;
+  }
+  anteciparLeitura(link);
+  if (link.site === 'youtube' && tab.id != null) {
+    const dur = await lerDuracao(tab.id);  // vem da própria aba, chega antes da leitura
+    if (dur && !$('meta').textContent) aplicarVideo(link, S.videoTitulo, dur);
+  }
 }
 
 init();

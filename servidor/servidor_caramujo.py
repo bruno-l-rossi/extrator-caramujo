@@ -9,6 +9,7 @@ converte é o yt-dlp + ffmpeg, rodando no Mac do Bruno. Só stdlib, Python 3.9+.
 Rotas (todas JSON):
   GET  /status          versões, destinos, perfis, build
   GET  /progresso       {ativo, fila[], recentes[]}
+  GET  /info?url=       lê o vídeo antes do clique: título, duração, tamanho por perfil
   GET  /config          configuração atual
   POST /config          muda configuração (mescla com a atual)
   GET  /historico?n=20  últimos downloads (origens.jsonl)
@@ -21,10 +22,11 @@ Rotas (todas JSON):
 
 Perfis: sample (WAV), referencia (MP3), video (MP4 H.264 pra edição), video_max.
 Arquivos em ~/.caramujo/: servidor_caramujo.py, servidor.log, estado.json,
-config.json, bin/yt-dlp (binário nightly próprio). Em Music/@rideblan33/:
+config.json, bin/atual (yt-dlp nightly próprio, em pasta), leituras/ (cache curto). Em Music/@rideblan33/:
 origens.jsonl (de onde veio cada arquivo).
 """
 
+import hashlib
 import json
 import os
 import plistlib
@@ -41,7 +43,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-BUILD = "2026-11-16.1"
+BUILD = "2026-12-27.7"
 VERSAO_SERVIDOR = 4
 
 HOST = "127.0.0.1"
@@ -49,7 +51,11 @@ PORT = 8765
 HOME = os.path.expanduser("~")
 PASTA_APP = os.environ.get("CARAMUJO_HOME") or os.path.join(HOME, ".caramujo")
 PASTA_BIN = os.path.join(PASTA_APP, "bin")
-BIN_PROPRIO = os.path.join(PASTA_BIN, "yt-dlp")
+BIN_PROPRIO = os.path.join(PASTA_BIN, "yt-dlp")      # arquivo único (v4.0): hoje só reserva
+LINK_ATUAL = os.path.join(PASTA_BIN, "atual")        # aponta pra pasta da versão em uso
+NOME_NA_PASTA = "yt-dlp_macos"
+PASTA_LEITURAS = os.path.join(PASTA_APP, "leituras")
+PASTA_PARCIAIS = os.path.join(PASTA_APP, "parciais")
 ARQ_LOG = os.path.join(PASTA_APP, "servidor.log")
 ARQ_ESTADO = os.path.join(PASTA_APP, "estado.json")
 ARQ_CONFIG = os.path.join(PASTA_APP, "config.json")
@@ -58,7 +64,7 @@ os.makedirs(PASTA_APP, exist_ok=True)
 # ID fixo da extensão (vem da "key" do manifest.json). Só ela fala com o servidor.
 EXTENSAO_ID = "iahhihnpbcmcjhmkcepiecadnppgienf"
 
-URL_BIN_NIGHTLY = "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp_macos"
+URL_NIGHTLY = "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases"
 URL_DIAGNOSTICO = "https://www.youtube.com/watch?v=jNQXAC9IVRw"  # "Me at the zoo", curto e estável
 
 INTERVALO_UPDATE = 24 * 3600
@@ -66,6 +72,9 @@ RETRY_UPDATE = 30 * 60
 LIMITE_SILENCIO = 180        # yt-dlp sem escrever nada por 3 min = travou
 LIMITE_SILENCIO_CONV = 300   # ffmpeg convertendo demora mais sem escrever
 LIMITE_TOTAL = 4 * 3600
+VALIDADE_LEITURA = 3600      # os links que o YouTube devolve duram umas 6 h; 1 h é folga
+MAX_LEITURAS = 10
+ESPERA_LEITURA = 25          # quanto o download espera uma leitura que já começou
 VIGIA_INTERVALO = 5          # de quantos em quantos segundos o vigia confere o silêncio
 
 PERFIS = {
@@ -98,6 +107,7 @@ CONFIG_PADRAO = {
 NAVEGADORES = ("chrome", "brave", "edge", "firefox", "safari")
 RESOLUCOES = (0, 720, 1080, 1440, 2160)
 
+NOME_OCUPADO = "CARAMUJO_NOME_OCUPADO"
 CAMPOS_INFO = "%(.{id,title,channel,uploader,duration,webpage_url,filepath})j"
 TPL_DL = ("download:CRMJ|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s"
           "|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s"
@@ -315,6 +325,8 @@ def achar_exe(nome):
     Intel), PATH, deno, sistema. O ~/.local/bin (pip da v2) fica por último."""
     candidatos = []
     if nome == "yt-dlp":
+        # realpath: um processo aberto segue na pasta dele mesmo se o update trocar o link
+        candidatos.append(os.path.join(os.path.realpath(LINK_ATUAL), NOME_NA_PASTA))
         candidatos.append(BIN_PROPRIO)
     candidatos += [
         "/opt/homebrew/bin/" + nome,
@@ -344,7 +356,7 @@ class Ferramentas:
 
     @property
     def proprio(self):
-        return bool(self.ytdlp) and self.ytdlp == BIN_PROPRIO
+        return bool(self.ytdlp) and self.ytdlp.startswith(os.path.realpath(PASTA_BIN) + os.sep) or self.ytdlp == BIN_PROPRIO
 
     @property
     def origem(self):
@@ -378,31 +390,101 @@ TRAVA_YTDLP = threading.Lock()      # nunca atualiza no meio de um download, nem
 ATUALIZANDO = threading.Event()
 
 
-def baixar_binario_proprio():
-    """Baixa o yt-dlp nightly (binário oficial universal do macOS) pra ~/.caramujo/bin."""
+def _baixar_url(url, destino, limite=300):
+    req = urllib.request.Request(url, headers={"User-Agent": "extrator-caramujo"})
+    fim = time.time() + limite
+    with urllib.request.urlopen(req, timeout=60) as r, open(destino, "wb") as f:
+        while True:
+            pedaco = r.read(1 << 20)
+            if not pedaco:
+                return
+            f.write(pedaco)
+            if time.time() > fim:
+                raise RuntimeError("download do yt-dlp demorou demais")
+
+
+def _ultima_nightly():
+    """Versão mais nova, lida do redirecionamento de /releases/latest (sem baixar nada)."""
+    req = urllib.request.Request(URL_NIGHTLY + "/latest", method="HEAD", headers={"User-Agent": "extrator-caramujo"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        tag = r.geturl().rstrip("/").rsplit("/", 1)[-1]
+    if not re.fullmatch(r"\d{4}(\.\d+){2,3}", tag):
+        raise RuntimeError("versão estranha do yt-dlp: %r" % tag[:60])
+    return tag
+
+
+def soma_confere(arquivo, lista, nome):
+    """Confere o SHA-256 do arquivo contra a lista oficial SHA2-256SUMS."""
+    h = hashlib.sha256()
+    with open(arquivo, "rb") as f:
+        for pedaco in iter(lambda: f.read(1 << 20), b""):
+            h.update(pedaco)
+    for l in lista.splitlines():
+        partes = l.split()
+        if len(partes) == 2 and partes[1].lstrip("*") == nome:
+            return partes[0].lower() == h.hexdigest()
+    return False
+
+
+def apontar_atual(pasta):
+    tmp = LINK_ATUAL + ".novo"
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    os.symlink(os.path.basename(pasta), tmp)
+    os.replace(tmp, LINK_ATUAL)
+
+
+def podar_versoes():
+    """Guarda a versão em uso e a anterior. Só mexe nas pastas ytdlp-* que o próprio servidor criou."""
+    atual = os.path.basename(os.path.realpath(LINK_ATUAL))
+    velhas = [n for n in os.listdir(PASTA_BIN) if n.startswith("ytdlp-") and n != atual
+              and os.path.isdir(os.path.join(PASTA_BIN, n))]
+    velhas.sort(key=lambda n: os.path.getmtime(os.path.join(PASTA_BIN, n)), reverse=True)
+    for n in velhas[1:]:
+        shutil.rmtree(os.path.join(PASTA_BIN, n), ignore_errors=True)
+
+
+def instalar_ytdlp_em_pasta():
+    """Instala o yt-dlp nightly na versão em pasta. O arquivo único se descompacta a
+    cada chamada e perde uns 5 s nisso; em pasta ele abre em 0,2 s. Essa versão não
+    sabe se atualizar sozinha, então quem troca é o servidor."""
     if sys.platform != "darwin":
         return False
-    tmp = BIN_PROPRIO + ".novo"
+    trabalho = os.path.join(PASTA_BIN, "baixando-%d" % os.getpid())
     try:
         os.makedirs(PASTA_BIN, exist_ok=True)
-        req = urllib.request.Request(URL_BIN_NIGHTLY, headers={"User-Agent": "extrator-caramujo"})
-        with urllib.request.urlopen(req, timeout=90) as r, open(tmp, "wb") as f:
-            shutil.copyfileobj(r, f)
-        os.chmod(tmp, 0o755)
-        subprocess.run(["xattr", "-d", "com.apple.quarantine", tmp], capture_output=True)
-        v = subprocess.run([tmp, "--version"], capture_output=True, text=True, timeout=90)
+        tag = _ultima_nightly()
+        pasta = os.path.join(PASTA_BIN, "ytdlp-" + tag)
+        if os.path.realpath(LINK_ATUAL) == os.path.realpath(pasta) and os.path.isfile(os.path.join(pasta, NOME_NA_PASTA)):
+            log("yt-dlp já está na última versão:", tag)
+            return True
+        shutil.rmtree(trabalho, ignore_errors=True)
+        os.makedirs(trabalho)
+        zipado, somas = os.path.join(trabalho, "y.zip"), os.path.join(trabalho, "somas")
+        base = "%s/download/%s/" % (URL_NIGHTLY, tag)
+        _baixar_url(base + "SHA2-256SUMS", somas)
+        _baixar_url(base + "yt-dlp_macos.zip", zipado)
+        with open(somas, encoding="utf-8") as f:
+            if not soma_confere(zipado, f.read(), "yt-dlp_macos.zip"):
+                raise RuntimeError("o arquivo baixado não bate com a soma oficial")
+        solto = os.path.join(trabalho, "solto")
+        subprocess.run(["/usr/bin/ditto", "-x", "-k", zipado, solto], check=True, capture_output=True, timeout=120)
+        v = subprocess.run([os.path.join(solto, NOME_NA_PASTA), "--version"], capture_output=True, text=True, timeout=90)
         if v.returncode != 0 or not v.stdout.strip():
-            raise RuntimeError("binário baixado não roda: " + (v.stderr or "")[-200:])
-        os.replace(tmp, BIN_PROPRIO)
-        log("binário próprio do yt-dlp instalado:", v.stdout.strip())
+            raise RuntimeError("o yt-dlp baixado não roda: " + (v.stderr or "")[-200:])
+        shutil.rmtree(pasta, ignore_errors=True)
+        os.replace(solto, pasta)
+        apontar_atual(pasta)
+        podar_versoes()
+        log("yt-dlp em pasta instalado:", v.stdout.strip())
         return True
     except Exception as e:
-        log("não consegui baixar o binário do yt-dlp:", e)
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        log("não consegui instalar o yt-dlp em pasta:", e)
         return False
+    finally:
+        shutil.rmtree(trabalho, ignore_errors=True)
 
 
 def _rodar_update(cmd):
@@ -429,9 +511,9 @@ def atualizar_ytdlp(motivo):
     try:
         atualizar_estado(ultima_tentativa_update=agora)
         log("update do yt-dlp (%s)" % motivo)
-        if not FER.proprio and sys.platform == "darwin" and baixar_binario_proprio():
+        if instalar_ytdlp_em_pasta():
             ok = True
-        elif FER.proprio:
+        elif FER.ytdlp == BIN_PROPRIO:
             ok = _rodar_update([FER.ytdlp, "--update-to", "nightly"])
         elif FER.ytdlp and FER.brew and os.path.dirname(FER.ytdlp) == os.path.dirname(FER.brew):
             ok = _rodar_update([FER.brew, "upgrade", "yt-dlp"])
@@ -471,6 +553,10 @@ _ERROS = [
      "Sem conexão com a internet. Confere a rede e tenta de novo.", "tentar"),
     ("privado", r"Private video|members-only|Join this channel|Members-only", True,
      "Vídeo privado ou só pra membros do canal.", None),
+    ("sem_video", r"No video could be found|There is no video in this post|No media found|No video formats found", True,
+     "Não achei vídeo nem áudio nesse post.", None),
+    ("nao_suportado", r"No suitable extractor|Unsupported URL", True,
+     "Esse link não é de um post com vídeo. Abre o post e tenta por lá.", None),
     ("live", r"live event will begin|Premieres in|live stream recording is not available", True,
      "Essa live ou estreia ainda não terminou. Tenta de novo quando acabar.", "tentar"),
     ("indisponivel", r"Video unavailable|has been removed|no longer available|video is not available|"
@@ -481,6 +567,11 @@ _ERROS = [
      "Vídeo com restrição de idade. Só baixa com o login do Chrome ligado nas opções.", "cookies"),
     ("bot", r"Sign in to confirm|not a bot", False,
      "O YouTube pediu login pra provar que não é robô. Liga o login do Chrome nas opções.", "cookies"),
+    ("login", r"only works when logged-in|login required|log ?in required|Account authentication is required|"
+              r"requires authentication|--cookies-from-browser|Use --cookies|empty media response", None,
+     "O YouTube só entrega esse vídeo com login. Liga o login do Chrome nas opções.", "cookies"),
+    ("bloqueio", r"IP address is blocked", None,
+     "O YouTube bloqueou o acesso pela tua rede. Tenta com o login do Chrome ligado ou por outra rede.", "cookies"),
     ("403", r"HTTP Error 403|Forbidden", False,
      "O YouTube recusou o download (403) depois de atualizar o yt-dlp e tentar outros caminhos. "
      "Tenta de novo em alguns minutos.", "cookies"),
@@ -495,7 +586,7 @@ _ERROS = [
 ]
 
 
-def classificar_erro(linhas, cfg=None):
+def classificar_erro(linhas, cfg=None, site="YouTube"):
     """Lê a saída do yt-dlp e devolve {nome, texto, acao, final}.
     final=True: não adianta tentar outro caminho."""
     cfg = cfg or {}
@@ -510,7 +601,7 @@ def classificar_erro(linhas, cfg=None):
                     final = not cfg.get("cookies")
                 if nome == "403" and cfg.get("cookies"):
                     acao = "tentar"
-                return {"nome": nome, "texto": msg, "acao": acao, "final": bool(final)}
+                return {"nome": nome, "texto": msg.replace("YouTube", site), "acao": acao, "final": bool(final)}
     bruto = (erros or linhas or ["yt-dlp falhou sem mensagem."])[-1]
     bruto = re.sub(r"^ERROR:\s*", "", bruto).strip()[:300]
     return {"nome": "desconhecido", "texto": "Falha no download: " + bruto, "acao": "tentar", "final": False}
@@ -593,6 +684,14 @@ def flags_youtube():
     return f
 
 
+def flags_site(midia):
+    """Fora do YouTube: nada de leitor genérico (ele abriria qualquer endereço) e, em
+    post com vários vídeos, só o primeiro."""
+    if midia["site"] == "youtube":
+        return []
+    return ["--use-extractors", "default,-generic", "--playlist-items", "1"]
+
+
 def args_perfil(perfil, cfg):
     if perfil == "sample":
         # WAV direto da melhor faixa de áudio: 1 decodificação, sem MP3 no meio.
@@ -606,12 +705,15 @@ def args_perfil(perfil, cfg):
     return ["-f", "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b", "--merge-output-format", "mp4"]  # video_max
 
 
-def montar_comando(url, perfil, destino, passo_args, arq_info, cfg):
+def montar_comando(url, perfil, destino, passo_args, arq_info, cfg, leitura=None, parciais=None, forcar=False, com_id=False):
+    midia = ler_link(url) or {"site": "youtube"}
+    # "Video by fulano" se repete no Instagram: sem o ID no nome, um vídeo tomaria o lugar do outro.
+    nome = "%(title).150B.%(ext)s" if midia["site"] == "youtube" and not com_id else "%(title).120B [%(id)s].%(ext)s"
     cmd = [
         FER.ytdlp, "--ignore-config",
         "--no-playlist", "--no-mtime",
         "--windows-filenames", "--trim-filenames", "180",
-        "-o", os.path.join(destino, "%(title).150B.%(ext)s"),
+        "-P", "home:" + destino, "-o", nome,
         "--newline", "--embed-metadata",
         "--progress-template", TPL_DL,
         "--progress-template", TPL_PP,
@@ -622,12 +724,23 @@ def montar_comando(url, perfil, destino, passo_args, arq_info, cfg):
     ]
     cmd += flags_youtube()
     cmd += args_perfil(perfil, cfg)
+    if parciais:
+        cmd += ["-P", "temp:" + parciais]
+    if forcar:
+        cmd += ["--force-overwrites"]
+    elif midia["site"] == "youtube" and not com_id:
+        # Antes de baixar: já tem arquivo com esse nome? Se deixar pro yt-dlp, ele regrava os
+        # metadados do arquivo que já estava lá. (%%%% aqui vira %% pro yt-dlp e % pro shell)
+        ext = {"sample": "wav", "referencia": "mp3"}.get(perfil, "mp4")
+        # --abort-on-error: sem ele o yt-dlp ignora a recusa e segue mesmo assim.
+        cmd += ["--abort-on-error", "--exec", 'before_dl:f=%%(filename)q; if [ -e "${f%%%%.*}.%s" ]; then echo %s; exit 1; fi' % (ext, NOME_OCUPADO)]
+    cmd += flags_site(midia)
     cmd += passo_args
-    cmd.append(url)
+    cmd += ["--load-info-json", leitura] if leitura else [url]
     return cmd
 
 
-def montar_escada(cfg, estado):
+def montar_escada(cfg, estado, site="youtube"):
     """Lista de tentativas, da mais barata à mais pesada. A que venceu nas últimas
     24 h vai pra frente."""
     passos = [
@@ -635,7 +748,7 @@ def montar_escada(cfg, estado):
         {"nome": "sem cache", "args": ["--no-cache-dir"]},
         {"nome": "yt-dlp novo", "args": ["--no-cache-dir"], "update": True},
     ]
-    for c in cfg.get("clientes_alternativos", []):
+    for c in cfg.get("clientes_alternativos", []) if site == "youtube" else []:
         passos.append({"nome": "cliente " + c,
                        "args": ["--no-cache-dir", "--extractor-args", "youtube:player_client=" + c]})
     passos.append({"nome": "IPv4", "args": ["--no-cache-dir", "--force-ipv4"]})
@@ -643,7 +756,7 @@ def montar_escada(cfg, estado):
         passos.append({"nome": "login do navegador",
                        "args": ["--no-cache-dir", "--cookies-from-browser", cfg.get("navegador_cookies", "chrome")]})
     v = estado.get("vencedora")
-    if isinstance(v, dict) and time.time() - v.get("quando", 0) < 86400:
+    if site == "youtube" and isinstance(v, dict) and time.time() - v.get("quando", 0) < 86400:
         for p in passos:
             if p["nome"] == v.get("nome") and not p.get("update"):
                 passos.remove(p)
@@ -671,6 +784,179 @@ def extrair_id(url):
             if m:
                 vid = m.group(2)
     return vid if vid and re.fullmatch(r"[\w-]{11}", vid) else None
+
+
+# (site, rótulo, host sem www, host canônico, caminho). O grupo 1 é o ID. A mesma lista
+# mora em extensao/comum.js; tests/test_servidor.py confere se as duas concordam.
+SITES = [
+    ("instagram", "Instagram", "instagram.com", "www.instagram.com", r"^/(?:[\w.]+/)?(?:p|reels?|tv)/(?!audio/)([\w-]+)"),
+    ("tiktok", "TikTok", "tiktok.com", "www.tiktok.com", r"^/@[\w.-]+/video/(\d+)"),
+    ("tiktok", "TikTok", "tiktok.com", "www.tiktok.com", r"^/t/(\w+)"),
+    ("tiktok", "TikTok", "vm.tiktok.com", "vm.tiktok.com", r"^/(\w+)"),
+    ("tiktok", "TikTok", "vt.tiktok.com", "vt.tiktok.com", r"^/(\w+)"),
+    ("x", "X", "x.com", "x.com", r"^/\w+/status/(\d+)"),
+    ("x", "X", "twitter.com", "x.com", r"^/\w+/status/(\d+)"),
+    ("soundcloud", "SoundCloud", "soundcloud.com", "soundcloud.com",
+     r"^/(?!(?:discover|search|you|stream|upload|charts|stations|pages|settings|messages|notifications|people)/)"
+     r"([\w-]+/(?!(?:sets|tracks|albums|reposts|likes|popular-tracks|comments|followers|following)/?$)[\w-]+(?:/s-\w+)?)/?$"),
+    ("vimeo", "Vimeo", "vimeo.com", "vimeo.com",
+     r"^/(?:channels/[\w-]+/|groups/[\w-]+/videos/)?(\d+(?:/[0-9a-f]{8,})?)"),
+    ("facebook", "Facebook", "facebook.com", "www.facebook.com", r"^/reel/(\d+)"),
+    ("facebook", "Facebook", "facebook.com", "www.facebook.com", r"^/[\w.-]+/videos/(?:[\w.-]+/)?(\d+)"),
+    ("twitch", "Twitch", "twitch.tv", "www.twitch.tv", r"^/videos/(\d+)"),
+    ("twitch", "Twitch", "twitch.tv", "www.twitch.tv", r"^/\w+/clip/([\w-]+)"),
+    ("twitch", "Twitch", "clips.twitch.tv", "clips.twitch.tv", r"^/([\w-]+)"),
+    ("reddit", "Reddit", "reddit.com", "www.reddit.com", r"^/(?:r|user)/[\w-]+/comments/(\w+)"),
+]
+ROTULOS = dict([("youtube", "YouTube")] + [(s[0], s[1]) for s in SITES])
+SO_AUDIO = ("soundcloud",)
+
+
+def ler_link(url):
+    """Devolve {site, rotulo, id, url limpa} ou None. A URL é remontada do zero: usuário,
+    porta e parâmetros do link original nunca chegam no yt-dlp."""
+    if not isinstance(url, str) or len(url) > 2000:
+        return None
+    yt = extrair_id(url)
+    if yt:
+        return {"site": "youtube", "rotulo": "YouTube", "id": yt, "url": "https://www.youtube.com/watch?v=" + yt}
+    try:
+        u = urlparse(url)
+        h = (u.hostname or "").lower()
+    except ValueError:
+        return None
+    if u.scheme not in ("http", "https"):
+        return None
+    h = re.sub(r"^(www|m|mobile|old|web)\.", "", h)
+    if h == "facebook.com" and re.fullmatch(r"/watch/?", u.path):
+        v = (parse_qs(u.query).get("v") or [""])[0]
+        if re.fullmatch(r"[0-9]+", v):
+            return {"site": "facebook", "rotulo": "Facebook", "id": "facebook:" + v,
+                    "url": "https://www.facebook.com/watch/?v=" + v}
+    for site, rotulo, host, canonico, rx in SITES:
+        m = re.match(rx, u.path, re.A) if h == host else None
+        if m and (m.end() == len(u.path) or m.group(0).endswith("/") or u.path[m.end()] == "/"):
+            return {"site": site, "rotulo": rotulo, "id": site + ":" + m.group(1),
+                    "url": "https://" + canonico + m.group(0)}
+    return None
+
+
+# ------------------------------------------------------------- leitura antecipada --
+
+def _tam(f, duracao):
+    t = f.get("filesize") or f.get("filesize_approx")
+    if not t and f.get("tbr") and duracao:
+        t = f["tbr"] * 125 * duracao
+    return t or 0
+
+
+def estimar_tamanhos(info, cfg):
+    """Tamanho aproximado do arquivo final de cada perfil, em bytes. Sem dado, fica de fora."""
+    dur = info.get("duration") or 0
+    fs = [f for f in info.get("formats") or [] if isinstance(f, dict)]
+    def tem(f, k):
+        return f.get(k) not in (None, "none")
+    audios = sorted((f for f in fs if tem(f, "acodec") and not tem(f, "vcodec")), key=lambda f: f.get("abr") or f.get("tbr") or 0)
+    videos = [f for f in fs if tem(f, "vcodec") and f.get("height")]
+    # o yt-dlp prefere arquivo direto a streaming (m3u8), e o bitrate do m3u8 engana a conta
+    videos = [f for f in videos if "m3u8" not in str(f.get("protocol"))] or videos
+    r = {}
+    if dur:
+        taxa = (audios[-1].get("asr") if audios else None) or 48000
+        r["sample"] = dur * taxa * 4            # 16 bits, estéreo
+        r["referencia"] = dur * 190 * 125       # MP3 V2, uns 190 kbps
+    def lado(f):
+        return min(f["height"], f.get("width") or f["height"])   # vídeo em pé: vale o lado menor
+    def total(f):
+        t = _tam(f, dur)
+        return t + (0 if tem(f, "acodec") or not audios else _tam(audios[-1], dur)) if t else 0
+    if videos:
+        limite = cfg.get("resolucao_max") or 10 ** 6
+        cabem = [f for f in videos if lado(f) <= limite] or videos
+        h264 = [f for f in cabem if str(f.get("vcodec")).startswith(("avc", "h264"))]
+        r["video"] = total(max(h264 or cabem, key=lambda f: (lado(f), f.get("tbr") or 0)))
+        mp4 = [f for f in videos if f.get("ext") == "mp4"]
+        r["video_max"] = total(max(mp4 or videos, key=lambda f: (lado(f), f.get("tbr") or 0)))
+    return {k: int(v) for k, v in r.items() if v}
+
+
+class Leituras:
+    """Lê o vídeo quando o popup abre e guarda o resultado. O download que vier depois
+    pula essa etapa (--load-info-json). Se a leitura estiver velha ou falhar, o
+    download segue pelo caminho normal."""
+
+    def __init__(self):
+        self.trava = threading.Lock()
+        self.itens = {}
+
+    def limpar_disco(self):
+        shutil.rmtree(PASTA_LEITURAS, ignore_errors=True)
+        os.makedirs(PASTA_LEITURAS, exist_ok=True)
+
+    def _vale(self, it):
+        return not it["pronto"].is_set() or (it["ok"] and time.time() - it["quando"] < VALIDADE_LEITURA)
+
+    def pedir(self, midia, cfg):
+        """Devolve o item, começando a leitura se não houver uma válida."""
+        with self.trava:
+            it = self.itens.get(midia["id"])
+            if it and self._vale(it):
+                return it
+            it = {"pronto": threading.Event(), "ok": False, "quando": time.time(), "args": [], "erro": None,
+                  "info": {}, "serve": False,
+                  "arquivo": os.path.join(PASTA_LEITURAS, hashlib.sha1(midia["id"].encode()).hexdigest()[:16] + ".json")}
+            self.itens[midia["id"]] = it
+            prontos = sorted((k for k, v in self.itens.items() if v["pronto"].is_set()), key=lambda k: self.itens[k]["quando"])
+            for k in prontos[:max(0, len(self.itens) - MAX_LEITURAS)]:
+                try:
+                    os.remove(self.itens.pop(k)["arquivo"])
+                except OSError:
+                    pass
+        threading.Thread(target=self._ler, args=(it, midia, cfg), daemon=True).start()
+        return it
+
+    def _ler(self, it, midia, cfg):
+        try:
+            passo = next(p for p in montar_escada(cfg, carregar_estado(), midia["site"]) if not p.get("update"))
+            it["args"] = passo["args"]
+            cmd = [FER.ytdlp, "--ignore-config", "-J", "--no-playlist", "--socket-timeout", "20"]
+            cmd += flags_youtube() + flags_site(midia) + passo["args"] + [midia["url"]]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, errors="replace")
+            if r.returncode != 0:
+                it["erro"] = classificar_erro(r.stderr.splitlines(), cfg, midia["rotulo"])
+                return
+            info = json.loads(r.stdout)
+            if info.get("_type") == "playlist":     # post com vários: mostra o 1º, mas não reaproveita
+                info = next((e for e in info.get("entries") or [] if e), {})
+            elif not info.get("is_live"):
+                with open(it["arquivo"], "w", encoding="utf-8") as f:
+                    f.write(r.stdout)
+                it["serve"] = True
+            it["info"] = {"titulo": info.get("title"), "canal": info.get("channel") or info.get("uploader"),
+                          "duracao": info.get("duration"), "ao_vivo": bool(info.get("is_live")),
+                          "tamanhos": estimar_tamanhos(info, cfg)}
+            it["ok"] = True
+        except Exception as e:
+            log("leitura antecipada falhou:", repr(e)[:200])
+        finally:
+            it["quando"] = time.time()
+            it["pronto"].set()
+
+    def aproveitar(self, job):
+        """Leitura pronta pra este job, ou None. Se ela já começou, espera terminar."""
+        with self.trava:
+            it = self.itens.get(job.video_id)
+        if not it:
+            return None
+        fim = time.time() + ESPERA_LEITURA
+        while not it["pronto"].is_set() and not job.cancelado and time.time() < fim:
+            it["pronto"].wait(0.2)
+        if it["pronto"].is_set() and it["serve"] and self._vale(it) and os.path.isfile(it["arquivo"]):
+            return it
+        return None
+
+
+LEITURAS = Leituras()
 
 
 def registrar_origem(cfg, entrada):
@@ -732,24 +1018,29 @@ RE_PARCIAL = re.compile(r"(\.part(-Frag\d+)?|\.ytdl|\.temp(\.[A-Za-z0-9]+)?|"
                         r"\.f\d+(-\w+)?\.[a-z0-9]{2,4}(\.part|\.ytdl)?)$")
 
 
-def limpar_parciais(destino, desde):
-    """Apaga restos de download (.part, .ytdl, .f251.webm...) criados a partir de `desde`."""
-    n = 0
+def pasta_parciais(id_job, destino):
+    """Os pedaços do download ficam aqui, e só o arquivo pronto vai pro destino. Em
+    ~/Downloads o macOS deixa o servidor gravar, mas não listar nem apagar. Se o destino
+    é outro disco, os pedaços ficam nele, pra não encher o disco interno."""
+    base = PASTA_PARCIAIS
+    if outro_disco(destino):
+        base = os.path.join(destino, ".caramujo-parciais")
+    return os.path.join(base, str(int(id_job)))
+
+
+def outro_disco(destino):
     try:
-        nomes = os.listdir(destino)
+        return os.stat(destino).st_dev != os.stat(PASTA_APP).st_dev
     except OSError:
-        return 0
-    for nome in nomes:
-        if not RE_PARCIAL.search(nome):
-            continue
-        p = os.path.join(destino, nome)
-        try:
-            if os.path.isfile(p) and os.path.getmtime(p) >= desde - 5:
-                os.remove(p)
-                n += 1
-        except OSError:
-            pass
-    return n
+        return False
+
+
+def apagar_parciais(pasta):
+    shutil.rmtree(pasta, ignore_errors=True)
+    try:
+        os.rmdir(os.path.dirname(pasta))    # só sai se estiver vazia
+    except OSError:
+        pass
 
 
 def mais_novo(destino, desde):
@@ -786,7 +1077,12 @@ class Job:
     def __init__(self, url, perfil, destino, titulo="", id=None):
         self.id = id or novo_id()
         self.url = url
-        self.video_id = extrair_id(url)
+        midia = ler_link(url) or {"site": "youtube", "rotulo": "YouTube", "id": None}
+        self.site = midia["site"]
+        self.site_rotulo = midia["rotulo"]
+        self.video_id = midia["id"]
+        self.forcar = False         # "Baixar de novo": troca o arquivo que já existe
+        self.com_id = False         # põe o ID no nome, pra não bater com outro vídeo de mesmo título
         self.perfil = perfil
         self.destino = destino
         self.titulo = titulo or ""
@@ -815,7 +1111,8 @@ class Job:
 
     def resumo(self):
         return {"id": self.id, "url": self.url, "perfil": self.perfil, "destino": self.destino,
-                "titulo": self.titulo, "pasta": self.pasta, "inicio": self.inicio}
+                "titulo": self.titulo, "pasta": self.pasta, "inicio": self.inicio,
+                "forcar": self.forcar, "com_id": self.com_id}
 
 
 class Fila:
@@ -1011,12 +1308,14 @@ def _sucesso(job, cfg, destino, passo, arq_info, inicio):
     if arquivo:
         registrar_origem(cfg, {
             "data": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "id_video": job.video_id, "url": job.url, "titulo": titulo,
+            "id_video": job.video_id, "site": job.site, "url": job.url, "titulo": titulo,
             "canal": info.get("channel") or info.get("uploader"), "duracao": info.get("duration"),
             "perfil": job.perfil, "destino": job.destino, "arquivo": arquivo, "estrategia": passo["nome"],
         })
         marcar_origem_finder(arquivo, job.url)
-    if passo["nome"] == "padrão":
+    if job.site != "youtube" or passo.get("leitura"):
+        pass        # a vencedora só diz respeito à escada do YouTube
+    elif passo["nome"] == "padrão":
         atualizar_estado(vencedora=None)
     elif not passo.get("update"):
         atualizar_estado(vencedora={"nome": passo["nome"], "quando": time.time()})
@@ -1032,7 +1331,12 @@ def _sucesso(job, cfg, destino, passo, arq_info, inicio):
 def _rodar_escada(job, cfg, destino, tipo):
     inicio = job.inicio or time.time()
     arq_info = os.path.join(PASTA_APP, "info_%d.json" % job.id)
-    passos = montar_escada(cfg, carregar_estado())
+    parciais = pasta_parciais(job.id, destino)
+    os.makedirs(parciais, exist_ok=True)
+    passos = montar_escada(cfg, carregar_estado(), job.site)
+    leitura = LEITURAS.aproveitar(job)
+    if leitura:
+        passos.insert(0, {"nome": "leitura pronta", "args": leitura["args"], "leitura": leitura["arquivo"]})
     ultimas, travou, cls = [], 0, None
     try:
         for i, passo in enumerate(passos):
@@ -1041,7 +1345,7 @@ def _rodar_escada(job, cfg, destino, tipo):
             if passo.get("update"):
                 if time.time() - carregar_estado().get("ultima_tentativa_update", 0) < 3600:
                     continue  # já atualizou faz pouco, repetir não muda nada
-                job.set(estado="atualizando", pct=0, etapa="YouTube recusou. Atualizando o yt-dlp e tentando de novo…")
+                job.set(estado="atualizando", pct=0, etapa="%s recusou. Atualizando o yt-dlp e tentando de novo…" % job.site_rotulo)
                 atualizar_ytdlp("falha no download")
             if not FER.ytdlp:
                 cls = {"texto": "yt-dlp não encontrado. Roda o instalar.sh do servidor.", "acao": "instalar"}
@@ -1052,29 +1356,42 @@ def _rodar_escada(job, cfg, destino, tipo):
                 os.remove(arq_info)
             except OSError:
                 pass
-            cmd = montar_comando(job.url, job.perfil, destino, passo["args"], arq_info, cfg)
+            cmd = montar_comando(job.url, job.perfil, destino, passo["args"], arq_info, cfg, passo.get("leitura"),
+                                 parciais, job.forcar, job.com_id)
             log("tentativa %d (%s) %s %s" % (i + 1, passo["nome"], job.perfil, job.url))
             codigo, ultimas = rodar_ytdlp(job, cmd, tipo)
+            if (not job.cancelado and not job.forcar and not job.com_id
+                    and any(l == NOME_OCUPADO or ("has already been downloaded" in l and destino in l) for l in ultimas)):
+                job.com_id = True       # nome ocupado por outro arquivo: repete com o ID no nome
+                cmd = montar_comando(job.url, job.perfil, destino, passo["args"], arq_info, cfg, passo.get("leitura"),
+                                     parciais, False, True)
+                try:
+                    os.remove(arq_info)
+                except OSError:
+                    pass
+                codigo, ultimas = rodar_ytdlp(job, cmd, tipo)
             if job.cancelado:
                 break
             if codigo == 0:
                 _sucesso(job, cfg, destino, passo, arq_info, inicio)
                 return
-            cls = classificar_erro(ultimas, cfg)
+            cls = classificar_erro(ultimas, cfg, job.site_rotulo)
             log("falhou (código %s, classe %s):" % (codigo, cls["nome"]))
             for l in ultimas[-8:]:
                 log("   ", l)
             if cls["nome"] == "travou":
                 travou += 1
+            if passo.get("leitura") and cls["nome"] not in ("disco", "rede"):
+                continue    # a leitura pode ter vencido: quem decide é o caminho normal
             if cls["final"] or travou >= 2:
                 break
-        limpar_parciais(destino, inicio)
         if job.cancelado:
             job.set(estado="cancelado", texto="Cancelado.", acao=None, fim=time.time(), velocidade=None, eta=None)
         else:
             cls = cls or {"texto": "Falhou sem mensagem. Roda o diagnóstico.", "acao": "diagnostico"}
             job.set(estado="erro", texto=cls["texto"], acao=cls["acao"], fim=time.time(), velocidade=None, eta=None)
     finally:
+        apagar_parciais(parciais)
         try:
             os.remove(arq_info)
         except OSError:
@@ -1109,12 +1426,13 @@ def loop_worker():
 def retomar():
     """Depois de um restart: o job que estava rodando vira erro (com limpeza dos
     restos), e a fila que sobrou continua."""
+    shutil.rmtree(PASTA_PARCIAIS, ignore_errors=True)
     est = carregar_estado()
     FILA.recentes = [r for r in est.get("recentes", []) if isinstance(r, dict)][:10]
     ativo = est.get("ativo")
     if isinstance(ativo, dict) and ativo.get("url") and ativo.get("perfil") in PERFIS:
-        if ativo.get("pasta"):
-            limpar_parciais(ativo["pasta"], ativo.get("inicio") or 0)
+        if ativo.get("pasta") and ativo.get("id"):
+            apagar_parciais(pasta_parciais(ativo["id"], ativo["pasta"]))
         j = Job(ativo["url"], ativo["perfil"], ativo.get("destino"), ativo.get("titulo"), id=ativo.get("id"))
         j.set(estado="erro", fim=time.time(), acao="tentar",
               texto="O servidor reiniciou no meio do download. Baixa de novo.")
@@ -1122,7 +1440,10 @@ def retomar():
         del FILA.recentes[10:]
     for m in est.get("fila", []):
         if isinstance(m, dict) and m.get("url") and m.get("perfil") in PERFIS:
-            FILA.adicionar(Job(m["url"], m["perfil"], m.get("destino"), m.get("titulo"), id=m.get("id")))
+            j = Job(m["url"], m["perfil"], m.get("destino"), m.get("titulo"), id=m.get("id"))
+            j.forcar = bool(m.get("forcar"))
+            j.com_id = bool(m.get("com_id"))
+            FILA.adicionar(j)
     atualizar_estado(ativo=None, recentes=FILA.recentes)
 
 
@@ -1271,6 +1592,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, FILA.snapshot())
         if ro.path == "/config":
             return self._json(200, {"ok": True, "config": cfg, "status": info_status(cfg)})
+        if ro.path == "/info":
+            return self._info(cfg, (q.get("url") or [""])[0])
         if ro.path == "/historico":
             try:
                 n = max(1, min(100, int((q.get("n") or ["20"])[0])))
@@ -1325,11 +1648,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(202, {"ok": True})
         self._json(404, {"ok": False, "erro": "rota desconhecida"})
 
+    def _info(self, cfg, url):
+        midia = ler_link(url)
+        if not midia:
+            return self._json(400, {"ok": False, "erro": "Link não suportado."})
+        if not FER.ytdlp or ATUALIZANDO.is_set():
+            return self._json(503, {"ok": False, "erro": "yt-dlp ocupado ou ausente."})
+        it = LEITURAS.pedir(midia, cfg)
+        it["pronto"].wait(65)
+        if not it["ok"]:
+            erro = it["erro"] or {}
+            return self._json(200, {"ok": False, "erro": erro.get("texto") or "Não consegui ler esse link.",
+                                    "acao": erro.get("acao")})
+        return self._json(200, dict(it["info"], ok=True, site=midia["site"]))
+
     def _baixar(self, cfg, corpo):
-        vid = extrair_id(corpo.get("url", ""))
+        midia = ler_link(corpo.get("url", ""))
+        vid = midia and midia["id"]
         perfil = corpo.get("perfil") or COMPAT_FORMATO.get(corpo.get("formato"))
         if not vid or perfil not in PERFIS:
-            return self._json(400, {"ok": False, "erro": "URL do YouTube ou perfil inválido."})
+            return self._json(400, {"ok": False, "erro": "Link não suportado ou perfil inválido."})
+        if midia["site"] in SO_AUDIO and PERFIS[perfil]["tipo"] == "video":
+            return self._json(400, {"ok": False, "erro": "%s só tem áudio. Usa Sample ou Referência." % midia["rotulo"]})
         ids = [d["id"] for d in cfg["destinos"]]
         destino = corpo.get("destino") if corpo.get("destino") in ids else cfg["perfil_destino"][perfil]
         if not FER.ytdlp:
@@ -1343,8 +1683,11 @@ class Handler(BaseHTTPRequestHandler):
         repetido = FILA.repetido(vid, perfil, destino)
         if repetido:
             return self._json(200, {"ok": True, "id": repetido, "na_fila": True})
-        url = "https://www.youtube.com/watch?v=" + vid
-        job = Job(url, perfil, destino, str(corpo.get("titulo") or "")[:200])
+        job = Job(midia["url"], perfil, destino, str(corpo.get("titulo") or "")[:200])
+        # Só troca um arquivo se ele for mesmo deste vídeo. Outro vídeo com o mesmo título fica intacto.
+        antigo = ja_baixado(cfg, vid, perfil, destino) if corpo.get("forcar") else None
+        job.forcar = bool(antigo)
+        job.com_id = bool(antigo) and "[%s]" % vid in os.path.basename(antigo["arquivo"])
         pos = FILA.adicionar(job)
         self._json(202, {"ok": True, "id": job.id, "posicao": pos})
 
@@ -1379,6 +1722,7 @@ def main():
     log("Extrator Caramujo v%d (build %s) em http://%s:%d" % (VERSAO_SERVIDOR, BUILD, HOST, PORT))
     log("yt-dlp:", FER.ytdlp or "AUSENTE", FER.versao or "", "(%s)" % (FER.origem or "-"),
         "| ffmpeg:", FER.ffmpeg or "AUSENTE", "| js:", FER.deno or FER.node or "AUSENTE (vai dar 403)")
+    LEITURAS.limpar_disco()
     retomar()
     threading.Thread(target=loop_worker, daemon=True).start()
     threading.Thread(target=loop_update, daemon=True).start()
@@ -1390,4 +1734,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--instalar-ytdlp" in sys.argv:      # usado pelo instalar.sh
+        sys.exit(0 if instalar_ytdlp_em_pasta() else 1)
     main()

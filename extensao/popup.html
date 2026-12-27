@@ -29,6 +29,8 @@
   #colar input { width: 100%; padding: 8px; border-radius: 8px; border: 1px solid #333;
                  background: var(--card); color: var(--text); font-size: 12px; }
 
+  #copiado button { margin-top: 6px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
   .botoes { display: flex; gap: 8px; margin-bottom: 8px; }
   button.dl { flex: 1; padding: 12px 4px; border: none; border-radius: 10px; cursor: pointer;
               color: #fff; font-size: 14px; font-weight: 700; }
@@ -36,6 +38,7 @@
   #btnSample { background: var(--accent2); }
   #btnReferencia { background: var(--azul); }
   #btnVideo { background: var(--accent); }
+  button.dl small.tam { min-height: 14px; margin-top: 1px; }  /* altura fixa: o botão não pula quando o tamanho chega */
   button.dl:hover { filter: brightness(1.15); }
   button.dl:disabled { opacity: 0.4; cursor: default; filter: none; }
 
@@ -90,12 +93,13 @@
       <div id="meta"></div>
     </div>
   </div>
-  <div id="colar"><input id="inpUrl" type="text" placeholder="Cola aqui um link do YouTube"></div>
+  <div id="colar"><input id="inpUrl" type="text" placeholder="Cola um link: YouTube, Instagram, TikTok, X…">
+    <div id="copiado"></div></div>
 
   <div class="botoes">
-    <button class="dl" id="btnSample" data-perfil="sample" disabled>Sample<small>WAV</small></button>
-    <button class="dl" id="btnReferencia" data-perfil="referencia" disabled>Referência<small>MP3</small></button>
-    <button class="dl" id="btnVideo" data-perfil="video" disabled>Vídeo<small>MP4</small></button>
+    <button class="dl" id="btnSample" data-perfil="sample" disabled>Sample<small class="sub">WAV</small><small class="tam"></small></button>
+    <button class="dl" id="btnReferencia" data-perfil="referencia" disabled>Referência<small class="sub">MP3</small><small class="tam"></small></button>
+    <button class="dl" id="btnVideo" data-perfil="video" disabled>Vídeo<small class="sub">MP4</small><small class="tam"></small></button>
   </div>
 
   <details id="mais">
@@ -105,7 +109,7 @@
       <select id="selDestino"></select>
     </div>
     <div class="linha">
-      <button class="peq" id="btnMax" data-perfil="video_max" disabled>Vídeo na máxima qualidade (4K, AV1…)</button>
+      <button class="peq" id="btnMax" data-perfil="video_max" disabled>Vídeo na máxima qualidade (4K, AV1…)<span class="tam"></span></button>
     </div>
   </details>
 

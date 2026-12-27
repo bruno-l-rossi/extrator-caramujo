@@ -127,7 +127,7 @@ async function ciclo() {
 async function baixarDireto(urlBruta, perfil, tituloAba) {
   const url = urlLimpa(urlBruta || '');
   if (!url) {
-    notificar('sem-video', 'Sem vídeo', 'Isso não é um link de vídeo do YouTube.');
+    notificar('sem-video', 'Sem vídeo', 'Não achei um vídeo nesse link. Abre o post e tenta de novo.');
     return;
   }
   const r = await enviar('/baixar', { url, perfil, titulo: limparTitulo(tituloAba) });
@@ -154,7 +154,8 @@ function criarMenus() {
         id: m.id,
         title: m.title,
         contexts: ['link', 'page'],
-        documentUrlPatterns: ['https://www.youtube.com/*', 'https://m.youtube.com/*', 'https://music.youtube.com/*']
+        documentUrlPatterns: ['youtube', 'instagram', 'tiktok', 'x', 'twitter', 'soundcloud', 'vimeo', 'facebook', 'reddit']
+          .map((s) => `https://*.${s}.com/*`).concat('https://*.twitch.tv/*')
       });
     }
   });
