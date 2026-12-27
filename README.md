@@ -19,7 +19,7 @@ Baixa áudio (WAV ou MP3) ou vídeo (MP4) de qualquer vídeo do YouTube aberto n
 No Terminal:
 
 ```
-bash "/Users/bruno-l-rossi/Documents/Claude Cowork/OUTPUTS/extrator-caramujo/servidor/instalar.sh"
+bash "/Users/bruno-l-rossi/Documents/Claude Cowork/OUTPUTS/caramujo/extrator-caramujo/servidor/instalar.sh"
 ```
 
 Ele instala ffmpeg e deno pelo Homebrew (se faltarem), baixa o yt-dlp nightly pra `~/.caramujo/bin` e sobe o servidor. No fim tem que aparecer `ffmpeg True | js True`. Rodar de novo é seguro, e é o jeito de aplicar qualquer mudança no `servidor_caramujo.py`.

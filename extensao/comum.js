@@ -5,7 +5,7 @@ export const SERVIDOR = 'http://127.0.0.1:8765';
 export const BUILD_ESPERADO = '2026-11-16.1';
 export const ATIVOS = ['preparando', 'atualizando', 'baixando', 'convertendo'];
 export const CMD_INSTALAR =
-  'bash "/Users/bruno-l-rossi/Documents/Claude Cowork/OUTPUTS/extrator-caramujo/servidor/instalar.sh"';
+  'bash "/Users/bruno-l-rossi/Documents/Claude Cowork/OUTPUTS/caramujo/extrator-caramujo/servidor/instalar.sh"';
 
 // Aceita watch, shorts, live, embed e youtu.be. Devolve o ID de 11 caracteres ou null.
 export function idDoVideo(url) {
