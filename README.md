@@ -1,119 +1,50 @@
-# Extrator Caramujo
+# Extrator Caramujo 🎚️
 
-Baixa áudio (WAV ou MP3) ou vídeo (MP4) de qualquer vídeo do YouTube aberto na aba. Duas peças: a extensão do Chrome (os botões) e um servidor no teu Mac (yt-dlp, ffmpeg e deno fazem o trabalho pesado). Tudo roda na tua máquina.
+Extensão de Chrome que baixa o áudio ou o vídeo do YouTube já no formato do estúdio: **WAV** pro FL Studio, **MP3** de referência e **MP4** pro Final Cut.
 
-## O que mudou na v4
+Só funciona no Mac. Tudo roda na sua máquina.
 
-- **Três botões por intenção.** Sample (WAV), Referência (MP3) e Vídeo (MP4 H.264, abre no Final Cut). Cada um já sabe a pasta.
-- **Fila.** Clica em quantos vídeos quiser. Baixa um por vez, dá pra cancelar o atual ou tirar da fila.
-- **Atalhos e clique direito.** Baixa sem abrir o popup, até de um link na busca do YouTube.
-- **Menos 403.** O servidor usa o yt-dlp nightly, se atualiza sozinho e, se o YouTube recusar, tenta outros caminhos antes de desistir.
-- **Sabe de onde veio cada arquivo.** Guarda URL, canal e data de tudo que baixa.
-- **Aguenta reinício.** Se o servidor cair no meio, o popup avisa e limpa os restos.
-- **Pastas pelas Opções**, sem editar código.
+## Como instalar
 
-## Instalar (do zero ou vindo da v3)
+Precisa do [Homebrew](https://brew.sh).
 
-### 1. O servidor
+1. [Baixe o projeto aqui](https://github.com/bruno-l-rossi/extrator-caramujo/archive/refs/heads/main.zip) e descompacte.
+2. No Terminal, dentro da pasta, rode `bash servidor/instalar.sh`. No fim tem que aparecer `ffmpeg True | js True`.
+3. No Chrome, abra `chrome://extensions` e ligue o **Modo do desenvolvedor**.
+4. Clique em **Carregar sem compactação** e escolha a pasta `extensao`.
 
-No Terminal:
+Não apague a pasta depois: o Chrome usa os arquivos dela.
 
-```
-bash "/Users/bruno-l-rossi/Documents/Claude Cowork/OUTPUTS/caramujo/extrator-caramujo/servidor/instalar.sh"
-```
+## O que cada botão faz
 
-Ele instala ffmpeg e deno pelo Homebrew (se faltarem), baixa o yt-dlp nightly pra `~/.caramujo/bin` e sobe o servidor. No fim tem que aparecer `ffmpeg True | js True`. Rodar de novo é seguro, e é o jeito de aplicar qualquer mudança no `servidor_caramujo.py`.
+Abra um vídeo e clique no ícone da extensão.
 
-Precisa do Homebrew. Se não tiver, instala em https://brew.sh.
-
-### 2. A extensão
-
-A v4 tem ID fixo, e o servidor só aceita esse ID. Por isso:
-
-1. Abre `chrome://extensions`.
-2. Remove o Extrator Caramujo antigo, se tiver.
-3. Liga o **Modo do desenvolvedor**, clica em **Carregar sem compactação** e escolhe a pasta `extensao/`.
-4. Fixa o ícone na barra e aceita as notificações.
-
-Se o popup disser que o servidor não reconhece a extensão, é porque ficou a versão antiga carregada. Repete o passo 2.
-
-## Usar
-
-Abre um vídeo e clica no ícone.
-
-| Botão | Formato | Pasta padrão |
+| Botão | Sai em | Atalho |
 |---|---|---|
-| Sample | WAV, direto do áudio do YouTube | Samples |
-| Referência | MP3 (V2, uns 190 kbps) | Inspiration |
-| Vídeo | MP4 H.264 até 1080p | Downloads |
-| Vídeo na máxima qualidade (em "Mais opções") | MP4 com o que o YouTube tiver, até AV1 e 4K | Downloads |
+| Sample | WAV | Option+Shift+S |
+| Referência | MP3 | Option+Shift+R |
+| Vídeo | MP4 até 1080p | Option+Shift+V |
 
-O WAV mantém a taxa de amostragem da fonte (quase sempre 48 kHz). O FL Studio converte na importação.
+## O que mais dá pra fazer
 
-**Atalhos** (mudam em `chrome://extensions/shortcuts`): Option+Shift+S sample, Option+Shift+R referência, Option+Shift+V vídeo. Valem pra aba aberta.
+- **Baixar vários:** clique em quantos quiser. Eles entram na fila.
+- **Baixar sem abrir o vídeo:** clique com o botão direito num link do YouTube.
+- **Baixar em 4K:** abra **Mais opções**.
+- **Trocar as pastas** e a resolução em **Opções**.
+- **Achar a fonte de um sample:** cada download fica anotado em `~/Music/@rideblan33/origens.jsonl`, com link, canal e data.
 
-**Clique direito** na página de um vídeo ou num link do YouTube: "Caramujo: sample", "referência" ou "vídeo".
+## Dúvidas comuns
 
-**Já baixou esse?** O popup avisa e oferece mostrar no Finder ou baixar de novo.
+**Deu erro 403.** O servidor tenta outros caminhos sozinho. Se continuar, ligue o login do Chrome em **Opções**.
 
-**Fora do YouTube** o popup mostra um campo pra colar o link, mais a lista dos últimos downloads.
+**O servidor não reconhece a extensão.** Ficou uma versão antiga no Chrome. Remova e carregue a pasta `extensao` de novo.
 
-**Pastas, resolução e login do Chrome** ficam em Opções (link no popup).
+**Aparece "servidor desatualizado".** Rode o `instalar.sh` de novo.
 
-## De onde veio cada arquivo
+**Deu outro erro.** Clique em **Testar**, copie o relatório e [conte aqui](https://github.com/bruno-l-rossi/extrator-caramujo/issues/new).
 
-Todo download vira uma linha em `~/Music/@rideblan33/origens.jsonl`: data, URL, título, canal, duração, perfil, pasta e caminho do arquivo. O Finder também mostra a URL em "De onde veio" (Get Info). Serve pra achar a fonte de um sample quando precisar liberar o direito.
+---
 
-## Se der erro
+Quer mexer no código? Veja os [detalhes técnicos](docs/detalhes-tecnicos.md) e o [histórico de versões](CHANGELOG.md).
 
-1. Clica em **Testar** no rodapé do popup. Ele roda um download de teste e mostra versão do yt-dlp, runtime JS e o que o YouTube respondeu. Copia o relatório e cola numa conversa comigo.
-2. O servidor já tenta sozinho, nesta ordem: padrão, sem cache, yt-dlp atualizado, outros clientes do player, IPv4 e (se ligado) login do Chrome. O que funcionar vira o primeiro da próxima vez.
-3. 403 que não passa: liga o login do Chrome nas Opções, ou no botão que aparece junto do erro. Na primeira vez o macOS pergunta se o python pode acessar "Chrome Safe Storage": Permitir sempre. Isso também libera vídeo com restrição de idade.
-4. O log fica em `~/.caramujo/servidor.log`:
-
-```
-tail -50 ~/.caramujo/servidor.log
-```
-
-5. O popup mostra "servidor desatualizado"? Roda o `instalar.sh` de novo.
-
-## Como funciona
-
-- O servidor escuta só em `127.0.0.1:8765`. Aceita pedido da extensão com o ID fixo (vem da `key` do `manifest.json`) e confere o cabeçalho `Host`, o que barra site tentando chegar nele.
-- Só baixa URL de vídeo do YouTube, e só pra pastas dentro do teu usuário (ou `/Volumes`).
-- O yt-dlp nightly atualiza no login e a cada 24 h. Se a atualização falhar (rede ainda subindo, por exemplo), tenta de novo em 30 min.
-- Download travado sem escrever nada por 3 min é encerrado. Processo órfão do ffmpeg morre junto.
-- Estado, fila e últimos downloads ficam em `~/.caramujo/estado.json`. Configuração em `~/.caramujo/config.json`.
-
-## Testes
-
-```
-python3 -m unittest discover -s tests
-```
-
-Rodam sem internet. Usam um yt-dlp falso pra testar fila, tentativas, cancelamento e travamento. O que depende do Mac (launchd, Finder, seletor de pasta, login do Chrome) a gente confere na mão.
-
-## Estrutura
-
-```
-extensao/               # carregar no Chrome
-├── manifest.json       # ID fixo (key), atalhos
-├── popup.html/js       # os 3 botões, fila, recentes
-├── background.js       # % no ícone, notificações, atalhos, clique direito
-├── opcoes.html/js      # pastas, resolução, login do Chrome
-├── comum.js            # funções compartilhadas e BUILD_ESPERADO
-└── icons/
-
-servidor/
-├── servidor_caramujo.py   # fila, yt-dlp, perfis, origens, config
-├── instalar.sh / desinstalar.sh
-└── com.caramujo.servidor.plist
-
-tests/test_servidor.py
-CHANGELOG.md
-PLANO-v4.md             # plano de trabalho e registro de progresso (pra IA retomar)
-```
-
-## Uso pessoal
-
-Baixar do YouTube vai contra os termos da plataforma. Referência e estudo no estúdio é uma coisa. Soltar sample sem liberar o direito é outra. Isso fica contigo, e o `origens.jsonl` existe pra te ajudar nisso.
+Uso pessoal. Baixar do YouTube vai contra os termos da plataforma, e lançar música com sample pede liberação do dono.
